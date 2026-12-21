@@ -91,10 +91,29 @@ async function fallback(pair: ChartPairInput, unavailableReason: string) {
 }
 
 function normalizeOhlcvList(ohlcvList: unknown[]): PairChartCandle[] {
-  return ohlcvList
-    .map(normalizeOhlcvRow)
-    .filter((candle): candle is PairChartCandle => Boolean(candle))
-    .sort((left, right) => left.timestamp - right.timestamp);
+  // Repeated snapshots must neither extend the chart nor double-count volume.
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const candles = new Map<number, PairChartCandle>();
+  for (const row of ohlcvList) {
+    const candle = normalizeOhlcvRow(row);
+    if (!candle || candle.timestamp > nowSeconds + 60) continue;
+
+    const previous = candles.get(candle.timestamp);
+    if (!previous || preferSnapshot(candle, previous)) {
+      candles.set(candle.timestamp, candle);
+    }
+  }
+  return Array.from(candles.values()).sort((a, b) => a.timestamp - b.timestamp);
+}
+
+// Prefer the snapshot with the greatest cumulative volume. Resolve ties
+// consistently even when an upstream cache changes the order of the rows.
+function preferSnapshot(a: PairChartCandle, b: PairChartCandle): boolean {
+  if (a.volume !== b.volume) return a.volume > b.volume;
+  if (a.high !== b.high) return a.high > b.high;
+  if (a.low !== b.low) return a.low < b.low;
+  if (a.open !== b.open) return a.open > b.open;
+  return a.close > b.close;
 }
 
 function normalizeOhlcvRow(row: unknown): PairChartCandle | undefined {
@@ -102,15 +121,19 @@ function normalizeOhlcvRow(row: unknown): PairChartCandle | undefined {
     return undefined;
   }
 
-  const [timestamp, open, high, low, close, volume] = row.map(toNumber);
+  const timestamp = toNumber(row[0]);
+  const open = toNumber(row[1]);
+  const high = toNumber(row[2]);
+  const low = toNumber(row[3]);
+  const close = toNumber(row[4]);
+  const volume = toNumber(row[5]);
 
   if (
+    !Number.isSafeInteger(timestamp) ||
     timestamp <= 0 ||
-    open <= 0 ||
-    high <= 0 ||
     low <= 0 ||
-    close <= 0 ||
-    high < low
+    high < Math.max(open, close) ||
+    low > Math.min(open, close)
   ) {
     return undefined;
   }
@@ -136,14 +159,15 @@ function getValidPairAddress(pair: ChartPairInput) {
 }
 
 function toNumber(value: unknown) {
-  if (typeof value === "number") {
-    return Number.isFinite(value) ? value : 0;
-  }
-
   if (typeof value === "string") {
-    const parsed = Number.parseFloat(value);
-    return Number.isFinite(parsed) ? parsed : 0;
+    const text = value.trim();
+    // Reject partial numbers like "1.25usd" while accepting small quotes in
+    // scientific notation. Invalid prices fail the range checks above.
+    if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(text)) {
+      return 0;
+    }
+    value = Number(text);
   }
 
-  return 0;
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
