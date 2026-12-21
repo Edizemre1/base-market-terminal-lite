@@ -152,3 +152,54 @@ test.describe("provider response fixture hardening", () => {
     expect(parseGeckoTerminalOhlcvResponse("bad")).toEqual([]);
   });
 });
+
+test.describe("GeckoTerminal candle integrity", () => {
+  function parse(rows: unknown[]) {
+    return parseGeckoTerminalOhlcvResponse({
+      data: { attributes: { ohlcv_list: rows } }
+    });
+  }
+
+  test("discards partial numbers, unsafe timestamps and out-of-range prices", () => {
+    const t = 1710000000;
+    for (const row of [
+      [t, "1.5usd", 2, 1, 1.5, 5],
+      [t, "0x2", 2, 1, 1.5, 5],
+      [t, "1e999", 2, 1, 1.5, 5],
+      [t, 3, 2, 1, 1.5, 5],
+      [t, 0.9, 2, 1, 1.5, 5],
+      [t, 1.5, 2, 1, 2.1, 5],
+      [t, 1.5, 2, 1, 0.9, 5],
+      [t + 0.5, 1, 2, 1, 2, 5],
+      [t * 1000, 1, 2, 1, 2, 5],
+      [Number.MAX_SAFE_INTEGER + 1, 1, 2, 1, 2, 5],
+      [t, 1, 2, 1, undefined, 5],
+      [t, 1, 2, 0, 2, 5]
+    ]) {
+      expect(parse([row])).toEqual([]);
+    }
+  });
+
+  test("resolves duplicates independent of input order, sorted oldest first", () => {
+    const t = 1710000000;
+    const rows = [
+      [t + 3600, 2, 2, 2, 2, 10],
+      [t, 3, 2, 1, 2, 99],
+      [String(t), 1, 2, 1, 2, 5],
+      [t, 1, 2, 1, 2, 7],
+      [t, 2, 2, 1, 1, 7]
+    ];
+    const expected = [
+      { timestamp: t, open: 2, high: 2, low: 1, close: 1, volume: 7 },
+      { timestamp: t + 3600, open: 2, high: 2, low: 2, close: 2, volume: 10 }
+    ];
+    expect(parse(rows)).toEqual(expected);
+    expect(parse([...rows].reverse())).toEqual(expected);
+  });
+
+  test("preserves small decimal quotes and normalizes invalid volume to zero", () => {
+    expect(parse([[1710000000, " 1e-8 ", "2E-8", ".00000001", "2e-8", "5x"]])).toEqual([
+      { timestamp: 1710000000, open: 1e-8, high: 2e-8, low: 1e-8, close: 2e-8, volume: 0 }
+    ]);
+  });
+});
